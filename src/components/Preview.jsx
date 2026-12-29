@@ -36,8 +36,43 @@ function RetakeIcon() {
   );
 }
 
+function PdfIcon() {
+  return (
+    <svg
+      width="40"
+      height="40"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <polyline points="14 2 14 8 20 8" />
+      <line x1="8" y1="13" x2="16" y2="13" />
+      <line x1="8" y1="17" x2="13" y2="17" />
+    </svg>
+  );
+}
+
+function formatFileSize(bytes) {
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export default function Preview({
-  photo,
+  pages,
+  activeIndex,
+  pdfDoc,
+  maxPages,
+  onSelectPage,
+  onAddPage,
+  onRemovePage,
+  onMovePage,
   onExplain,
   onRotate,
   onRetake,
@@ -46,20 +81,77 @@ export default function Preview({
   t,
 }) {
   const isBusy = isPreparing || isSending;
-  const warnings = [];
 
-  if (photo.quality?.isDark) {
+  if (pdfDoc) {
+    return (
+      <section className="paper-card preview-card">
+        <div>
+          <h1 className="screen-title">{t.previewTitle}</h1>
+          <p className="helper-text">{t.pdfPreviewHint}</p>
+        </div>
+
+        <div className="pdf-summary-box">
+          <div className="pdf-icon-wrap">
+            <PdfIcon />
+          </div>
+          <div className="pdf-meta">
+            <p className="pdf-name">{pdfDoc.fileName}</p>
+            <p className="pdf-details">
+              {formatFileSize(pdfDoc.byteSize)}
+              {pdfDoc.pageCount
+                ? ` · ${t.pdfPageCount.replace('{count}', String(pdfDoc.pageCount))}`
+                : ` · ${t.pdfPageCountUnknown}`}
+            </p>
+          </div>
+        </div>
+
+        <div className="button-stack">
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={onExplain}
+            disabled={isBusy}
+          >
+            {isSending ? t.sendingBtn : t.explainBtn}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onRetake}
+            disabled={isBusy}
+          >
+            {t.chooseAnotherBtn}
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  const activePage = pages[activeIndex] || pages[0];
+  if (!activePage) return null;
+
+  const warnings = [];
+  if (activePage.quality?.isDark) {
     warnings.push(t.warningDark);
   }
-  if (photo.quality?.isBlurry) {
+  if (activePage.quality?.isBlurry) {
     warnings.push(t.warningBlurry);
   }
+
+  const canAddMore = pages.length < maxPages;
 
   return (
     <section className="paper-card preview-card">
       <div>
         <h1 className="screen-title">{t.previewTitle}</h1>
-        <p className="helper-text">{t.previewHint}</p>
+        <p className="helper-text">
+          {pages.length > 1
+            ? t.pageCounter
+                .replace('{current}', String(activeIndex + 1))
+                .replace('{total}', String(pages.length))
+            : t.previewHint}
+        </p>
       </div>
 
       {warnings.length > 0 && (
@@ -76,10 +168,93 @@ export default function Preview({
 
       <div className="preview-frame">
         <img
-          src={photo.previewUrl}
-          alt={t.previewAlt}
+          src={activePage.previewUrl}
+          alt={t.previewPageAlt.replace('{n}', String(activeIndex + 1))}
           className="preview-image"
         />
+      </div>
+
+      <div className="pages-strip-wrap">
+        <div className="pages-strip" role="list" aria-label={t.pagesListLabel}>
+          {pages.map((page, index) => {
+            const isActive = index === activeIndex;
+            return (
+              <div
+                key={page.id}
+                role="listitem"
+                className={`page-thumb-card ${isActive ? 'is-active' : ''}`}
+              >
+                <button
+                  type="button"
+                  className="page-thumb-btn"
+                  onClick={() => onSelectPage(index)}
+                  disabled={isBusy}
+                  aria-current={isActive ? 'true' : undefined}
+                  aria-label={t.selectPageLabel.replace('{n}', String(index + 1))}
+                >
+                  <img
+                    src={page.previewUrl}
+                    alt=""
+                    className="page-thumb-img"
+                  />
+                  <span className="page-thumb-num">{index + 1}</span>
+                </button>
+
+                <div className="page-thumb-controls">
+                  <button
+                    type="button"
+                    className="thumb-ctrl-btn"
+                    onClick={() => onMovePage(index, -1)}
+                    disabled={isBusy || index === 0}
+                    aria-label={t.moveLeftLabel.replace('{n}', String(index + 1))}
+                    title={t.moveLeftTitle}
+                  >
+                    ←
+                  </button>
+                  <button
+                    type="button"
+                    className="thumb-ctrl-btn"
+                    onClick={() => onMovePage(index, 1)}
+                    disabled={isBusy || index === pages.length - 1}
+                    aria-label={t.moveRightLabel.replace('{n}', String(index + 1))}
+                    title={t.moveRightTitle}
+                  >
+                    →
+                  </button>
+                  <button
+                    type="button"
+                    className="thumb-ctrl-btn is-remove"
+                    onClick={() => onRemovePage(index)}
+                    disabled={isBusy}
+                    aria-label={t.removePageLabel.replace('{n}', String(index + 1))}
+                    title={t.removePageTitle}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+
+          {canAddMore && (
+            <button
+              type="button"
+              className="add-page-tile"
+              onClick={onAddPage}
+              disabled={isBusy}
+            >
+              <span className="add-page-plus" aria-hidden="true">
+                +
+              </span>
+              <span>{t.addPageBtn}</span>
+            </button>
+          )}
+        </div>
+        <p className="pages-limit-note">
+          {t.pagesLimitNote
+            .replace('{count}', String(pages.length))
+            .replace('{max}', String(maxPages))}
+        </p>
       </div>
 
       <div className="button-stack">

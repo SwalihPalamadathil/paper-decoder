@@ -1,8 +1,21 @@
-const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024; // 10 MB hard cap
+export const MAX_IMAGE_PAGES = 5;
+export const MAX_PDF_PAGES = 5;
+// Vercel's default inbound body limit is 4.5 MB.
+// Keep total base64 <= 3.8 MB so JSON request body stays safely under 4.5 MB.
+export const MAX_TOTAL_BASE64_LENGTH = 3_800_000;
+export const MAX_PDF_RAW_BYTES = Math.floor((MAX_TOTAL_BASE64_LENGTH * 3) / 4); // ~2.85 MB
+
+const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024; // 10 MB hard cap per image before compression
 const MIN_LONGEST_SIDE = 600;
-const MAX_DIMENSION = 1600;
-const JPEG_QUALITY = 0.85;
-const MAX_BASE64_LENGTH = 4_200_000; // Matches server/Vercel 4.5 MB request body limit
+const DEFAULT_MAX_DIMENSION = 1600;
+const DEFAULT_JPEG_QUALITY = 0.85;
+
+const COMPRESSION_TIERS = [
+  { maxDimension: 1600, quality: 0.72 },
+  { maxDimension: 1400, quality: 0.65 },
+  { maxDimension: 1200, quality: 0.58 },
+  { maxDimension: 1000, quality: 0.5 },
+];
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const HEIC_MIME_TYPES = new Set([
@@ -28,8 +41,15 @@ function getFileExtension(name) {
   return name.slice(lastDot + 1).toLowerCase();
 }
 
+export function isPdfFile(file) {
+  if (!file) return false;
+  const mime = (file.type || '').toLowerCase().trim();
+  const ext = getFileExtension(file.name);
+  return mime === 'application/pdf' || (!mime && ext === 'pdf') || ext === 'pdf';
+}
+
 /**
- * Validates that a single selected file is JPEG, PNG, or WebP and <= 10 MB.
+ * Validates that a single selected image file is JPEG, PNG, or WebP and <= 10 MB.
  * Throws Error with code: 'HEIC_NOT_SUPPORTED', 'UNSUPPORTED_IMAGE', or 'FILE_TOO_LARGE'.
  */
 export function validateImageFile(file) {
@@ -54,6 +74,88 @@ export function validateImageFile(file) {
   if (file.size > MAX_RAW_FILE_BYTES) {
     throw new Error('FILE_TOO_LARGE');
   }
+}
+
+export function countPdfPagesFromBytes(bytes) {
+  let latin1 = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    latin1 += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+
+  let maxCount = 0;
+  const countRegex = /\/Type\s*\/Pages\b[\s\S]{0,400}?\/Count\s+(\d+)/g;
+  let match;
+  while ((match = countRegex.exec(latin1)) !== null) {
+    const n = Number(match[1]);
+    if (Number.isInteger(n) && n > maxCount) {
+      maxCount = n;
+    }
+  }
+  if (maxCount > 0) return maxCount;
+
+  const pageMatches = latin1.match(/\/Type\s*\/Page(?![sA-Za-z])/g);
+  return pageMatches ? pageMatches.length : null;
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIndex = result.indexOf(',');
+      resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('UNSUPPORTED_IMAGE'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Validates a single PDF (magic header, <= ~2.85 MB so base64 stays under Vercel's 4.5 MB limit,
+ * and <= 5 pages when page count is detectable) and encodes it as base64.
+ */
+export async function processPdfFile(file) {
+  if (!file) {
+    throw new Error('INVALID_PDF');
+  }
+
+  if (file.size > MAX_PDF_RAW_BYTES) {
+    throw new Error('PDF_TOO_LARGE');
+  }
+
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+
+  // Check %PDF- magic header
+  if (
+    bytes.length < 5 ||
+    bytes[0] !== 0x25 || // %
+    bytes[1] !== 0x50 || // P
+    bytes[2] !== 0x44 || // D
+    bytes[3] !== 0x46 || // F
+    bytes[4] !== 0x2d // -
+  ) {
+    throw new Error('INVALID_PDF');
+  }
+
+  const pageCount = countPdfPagesFromBytes(bytes);
+  if (pageCount !== null && pageCount > MAX_PDF_PAGES) {
+    throw new Error('TOO_MANY_PAGES');
+  }
+
+  const base64 = await blobToBase64(file);
+  if (base64.length > MAX_TOTAL_BASE64_LENGTH) {
+    throw new Error('PDF_TOO_LARGE');
+  }
+
+  return {
+    fileName: file.name || 'document.pdf',
+    byteSize: file.size,
+    pageCount,
+    base64,
+    mimeType: 'application/pdf',
+  };
 }
 
 async function decodeImage(file) {
@@ -227,27 +329,7 @@ function canvasToJpegBlob(canvas, quality) {
   });
 }
 
-function blobToBase64(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIndex = result.indexOf(',');
-      resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('UNSUPPORTED_IMAGE'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-/**
- * Validates, EXIF-orients, rotates, resizes (max 1600px longest side),
- * analyzes brightness/blur, and exports a JPEG (quality 0.85).
- * Caller MUST call URL.revokeObjectURL(result.previewUrl) when done.
- */
-export async function processImageFile(file, rotationDegrees = 0) {
-  validateImageFile(file);
-
+async function renderImageToJpeg(file, rotationDegrees, maxDimension, quality) {
   const decoded = await decodeImage(file);
 
   try {
@@ -265,7 +347,7 @@ export async function processImageFile(file, rotationDegrees = 0) {
     const scaled = fitWithinMaxDimension(
       decoded.width,
       decoded.height,
-      MAX_DIMENSION
+      maxDimension
     );
 
     const outWidth = swapAxes ? scaled.height : scaled.width;
@@ -296,27 +378,94 @@ export async function processImageFile(file, rotationDegrees = 0) {
     );
     ctx.restore();
 
-    const quality = analyzeCanvasQuality(canvas);
-    const blob = await canvasToJpegBlob(canvas, JPEG_QUALITY);
+    const imageQuality = analyzeCanvasQuality(canvas);
+    const blob = await canvasToJpegBlob(canvas, quality);
     const base64 = await blobToBase64(blob);
-
-    if (base64.length > MAX_BASE64_LENGTH) {
-      throw new Error('FILE_TOO_LARGE');
-    }
-
-    const previewUrl = URL.createObjectURL(blob);
 
     return {
       blob,
-      previewUrl,
       base64,
       mimeType: 'image/jpeg',
       width: outWidth,
       height: outHeight,
       rotation,
-      quality,
+      quality: imageQuality,
     };
   } finally {
     decoded.cleanup();
   }
+}
+
+/**
+ * Validates, EXIF-orients, rotates, resizes (max 1600px longest side by default),
+ * analyzes brightness/blur, and exports a JPEG (quality 0.85 by default).
+ * Caller MUST call URL.revokeObjectURL(result.previewUrl) when done.
+ */
+export async function processImageFile(
+  file,
+  rotationDegrees = 0,
+  options = {}
+) {
+  validateImageFile(file);
+
+  const maxDimension = options.maxDimension || DEFAULT_MAX_DIMENSION;
+  const quality = options.quality || DEFAULT_JPEG_QUALITY;
+
+  const rendered = await renderImageToJpeg(
+    file,
+    rotationDegrees,
+    maxDimension,
+    quality
+  );
+
+  const previewUrl = URL.createObjectURL(rendered.blob);
+
+  return {
+    ...rendered,
+    previewUrl,
+  };
+}
+
+/**
+ * Ensures the combined base64 payload for up to 5 photos stays under Vercel's 4.5 MB limit.
+ * Re-compresses all photos progressively only when needed.
+ * Returns array of { data, mimeType }.
+ */
+export async function prepareImagePagesForUpload(pageItems) {
+  const currentTotal = pageItems.reduce(
+    (sum, item) => sum + item.base64.length,
+    0
+  );
+
+  if (currentTotal <= MAX_TOTAL_BASE64_LENGTH) {
+    return pageItems.map((item) => ({
+      data: item.base64,
+      mimeType: item.mimeType,
+    }));
+  }
+
+  for (const tier of COMPRESSION_TIERS) {
+    const compressed = [];
+    let total = 0;
+
+    for (const item of pageItems) {
+      const rendered = await renderImageToJpeg(
+        item.file,
+        item.rotation,
+        tier.maxDimension,
+        tier.quality
+      );
+      total += rendered.base64.length;
+      compressed.push({
+        data: rendered.base64,
+        mimeType: rendered.mimeType,
+      });
+    }
+
+    if (total <= MAX_TOTAL_BASE64_LENGTH) {
+      return compressed;
+    }
+  }
+
+  throw new Error('FILE_TOO_LARGE');
 }

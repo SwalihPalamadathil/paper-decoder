@@ -1,10 +1,41 @@
 import { useEffect, useRef, useState } from 'react';
 import { STRINGS } from './i18n/strings.js';
-import { processImageFile } from './utils/image.js';
+import {
+  MAX_IMAGE_PAGES,
+  isPdfFile,
+  prepareImagePagesForUpload,
+  processImageFile,
+  processPdfFile,
+} from './utils/image.js';
 import UploadScreen from './components/UploadScreen.jsx';
 import Preview from './components/Preview.jsx';
+import ResultCard from './components/ResultCard.jsx';
 
 const REQUEST_TIMEOUT_MS = 45000;
+const LANGUAGE_STORAGE_KEY = 'paper-decoder:lang';
+
+function readSavedLanguage() {
+  try {
+    const saved = window.localStorage.getItem(LANGUAGE_STORAGE_KEY);
+    return saved === 'ml' ? 'ml' : 'en';
+  } catch {
+    return 'en';
+  }
+}
+
+function saveLanguagePreference(lang) {
+  try {
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
+  } catch {
+    // Ignore storage errors in private browsing modes
+  }
+}
+
+function stopActiveSpeech() {
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
+}
 
 function PaperIcon() {
   return (
@@ -32,14 +63,19 @@ const KNOWN_UPLOAD_ERRORS = new Set([
   'IMAGE_TOO_SMALL',
   'HEIC_NOT_SUPPORTED',
   'UNSUPPORTED_IMAGE',
+  'PDF_TOO_LARGE',
+  'INVALID_PDF',
+  'TOO_MANY_PAGES',
+  'MIXED_FILE_TYPES',
+  'MULTIPLE_FILES',
 ]);
 
 export default function App() {
-  const [language, setLanguage] = useState('en');
+  const [language, setLanguage] = useState(readSavedLanguage);
   const [step, setStep] = useState('home'); // 'home' | 'preview' | 'loading' | 'result' | 'error'
-  const [sourceFile, setSourceFile] = useState(null);
-  const [rotation, setRotation] = useState(0);
-  const [photo, setPhoto] = useState(null); // { blob, previewUrl, base64, mimeType, width, height, rotation, quality }
+  const [pages, setPages] = useState([]); // [{ id, file, rotation, previewUrl, base64, mimeType, width, height, quality }]
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [pdfDoc, setPdfDoc] = useState(null); // { fileName, byteSize, pageCount, base64, mimeType }
   const [result, setResult] = useState(null);
   const [errorCode, setErrorCode] = useState(null);
   const [isPreparing, setIsPreparing] = useState(false);
@@ -47,37 +83,43 @@ export default function App() {
 
   const cameraInputRef = useRef(null);
   const galleryInputRef = useRef(null);
+  const addPageInputRef = useRef(null);
   const lastSourceRef = useRef('gallery');
-  const activePreviewUrlRef = useRef(null);
+  const pagesRef = useRef([]);
+  const nextIdRef = useRef(1);
   const sendingRef = useRef(false);
 
   const t = STRINGS[language];
 
-  function releasePreviewUrl(url) {
-    if (url) {
-      URL.revokeObjectURL(url);
-    }
-  }
-
-  function replacePhoto(nextPhoto) {
-    if (
-      activePreviewUrlRef.current &&
-      activePreviewUrlRef.current !== nextPhoto?.previewUrl
-    ) {
-      releasePreviewUrl(activePreviewUrlRef.current);
-    }
-    activePreviewUrlRef.current = nextPhoto?.previewUrl || null;
-    setPhoto(nextPhoto);
-  }
+  useEffect(() => {
+    pagesRef.current = pages;
+  }, [pages]);
 
   useEffect(() => {
     return () => {
-      if (activePreviewUrlRef.current) {
-        releasePreviewUrl(activePreviewUrlRef.current);
-        activePreviewUrlRef.current = null;
+      for (const page of pagesRef.current) {
+        if (page.previewUrl) {
+          URL.revokeObjectURL(page.previewUrl);
+        }
       }
     };
   }, []);
+
+  function revokePages(list) {
+    for (const page of list) {
+      if (page.previewUrl) {
+        URL.revokeObjectURL(page.previewUrl);
+      }
+    }
+  }
+
+  function clearMedia() {
+    revokePages(pagesRef.current);
+    pagesRef.current = [];
+    setPages([]);
+    setActiveIndex(0);
+    setPdfDoc(null);
+  }
 
   function openCameraPicker() {
     lastSourceRef.current = 'camera';
@@ -95,6 +137,13 @@ export default function App() {
     }
   }
 
+  function openAddPagePicker() {
+    if (addPageInputRef.current) {
+      addPageInputRef.current.value = '';
+      addPageInputRef.current.click();
+    }
+  }
+
   function handleRetake() {
     if (lastSourceRef.current === 'camera') {
       openCameraPicker();
@@ -103,10 +152,16 @@ export default function App() {
     }
   }
 
+  function handleLanguageChange(nextLang) {
+    const validLang = nextLang === 'ml' ? 'ml' : 'en';
+    stopActiveSpeech();
+    setLanguage(validLang);
+    saveLanguagePreference(validLang);
+  }
+
   function resetToHome() {
-    replacePhoto(null);
-    setSourceFile(null);
-    setRotation(0);
+    stopActiveSpeech();
+    clearMedia();
     setResult(null);
     setErrorCode(null);
     setIsSending(false);
@@ -115,73 +170,188 @@ export default function App() {
   }
 
   function showError(code) {
+    stopActiveSpeech();
     setErrorCode(code);
     setStep('error');
   }
 
-  async function ingestSingleFile(file) {
+  async function ingestFiles(files, { append = false } = {}) {
+    if (!files || files.length === 0) return;
+
+    const pdfFiles = files.filter((file) => isPdfFile(file));
+    const nonPdfFiles = files.filter((file) => !isPdfFile(file));
+
+    if (pdfFiles.length > 0 && nonPdfFiles.length > 0) {
+      showError('MIXED_FILE_TYPES');
+      return;
+    }
+
+    if (pdfFiles.length > 1) {
+      showError('MULTIPLE_FILES');
+      return;
+    }
+
     setIsPreparing(true);
     setErrorCode(null);
     setResult(null);
 
     try {
-      const prepared = await processImageFile(file, 0);
-      setSourceFile(file);
-      setRotation(0);
-      replacePhoto(prepared);
+      if (pdfFiles.length === 1) {
+        if (append) {
+          showError('MIXED_FILE_TYPES');
+          return;
+        }
+        const processedPdf = await processPdfFile(pdfFiles[0]);
+        clearMedia();
+        setPdfDoc(processedPdf);
+        setStep('preview');
+        return;
+      }
+
+      const existingCount = append ? pagesRef.current.length : 0;
+      if (existingCount + nonPdfFiles.length > MAX_IMAGE_PAGES) {
+        showError('TOO_MANY_PAGES');
+        return;
+      }
+
+      const preparedNewPages = [];
+      try {
+        for (const file of nonPdfFiles) {
+          const processed = await processImageFile(file, 0);
+          preparedNewPages.push({
+            id: nextIdRef.current++,
+            file,
+            rotation: 0,
+            previewUrl: processed.previewUrl,
+            base64: processed.base64,
+            mimeType: processed.mimeType,
+            width: processed.width,
+            height: processed.height,
+            quality: processed.quality,
+          });
+        }
+      } catch (err) {
+        revokePages(preparedNewPages);
+        throw err;
+      }
+
+      if (append) {
+        const nextPages = [...pagesRef.current, ...preparedNewPages];
+        pagesRef.current = nextPages;
+        setPages(nextPages);
+        setActiveIndex(nextPages.length - 1);
+      } else {
+        clearMedia();
+        pagesRef.current = preparedNewPages;
+        setPages(preparedNewPages);
+        setActiveIndex(0);
+      }
       setStep('preview');
     } catch (err) {
-      replacePhoto(null);
-      setSourceFile(null);
-      setRotation(0);
       const code = KNOWN_UPLOAD_ERRORS.has(err?.message)
         ? err.message
         : 'UNSUPPORTED_IMAGE';
+      if (!append) {
+        clearMedia();
+      }
       showError(code);
     } finally {
       setIsPreparing(false);
     }
   }
 
-  async function handleFileChange(event, source) {
+  async function handleFileChange(event, source, options = {}) {
     const files = Array.from(event.target.files || []);
     if (files.length === 0) return;
 
-    lastSourceRef.current = source;
-
-    if (files.length > 1) {
-      showError('MULTIPLE_FILES');
-      return;
+    if (!options.append) {
+      lastSourceRef.current = source;
     }
 
-    await ingestSingleFile(files[0]);
+    await ingestFiles(files, options);
   }
 
   async function handleFilesDropped(files) {
     lastSourceRef.current = 'gallery';
+    await ingestFiles(files, { append: false });
+  }
 
-    if (files.length > 1) {
-      showError('MULTIPLE_FILES');
+  function handleSelectPage(index) {
+    if (index >= 0 && index < pages.length) {
+      setActiveIndex(index);
+    }
+  }
+
+  function handleRemovePage(index) {
+    if (isPreparing || isSending) return;
+    const target = pages[index];
+    if (!target) return;
+
+    if (target.previewUrl) {
+      URL.revokeObjectURL(target.previewUrl);
+    }
+
+    const nextPages = pages.filter((_, i) => i !== index);
+    pagesRef.current = nextPages;
+    setPages(nextPages);
+
+    if (nextPages.length === 0) {
+      resetToHome();
       return;
     }
 
-    await ingestSingleFile(files[0]);
+    setActiveIndex((current) => Math.min(current, nextPages.length - 1));
+  }
+
+  function handleMovePage(index, direction) {
+    if (isPreparing || isSending) return;
+    const swapIndex = index + direction;
+    if (swapIndex < 0 || swapIndex >= pages.length) return;
+
+    const nextPages = [...pages];
+    const [moved] = nextPages.splice(index, 1);
+    nextPages.splice(swapIndex, 0, moved);
+
+    pagesRef.current = nextPages;
+    setPages(nextPages);
+
+    if (activeIndex === index) {
+      setActiveIndex(swapIndex);
+    } else if (activeIndex === swapIndex) {
+      setActiveIndex(index);
+    }
   }
 
   async function handleRotate() {
-    if (!sourceFile || isPreparing || isSending) return;
+    const target = pages[activeIndex];
+    if (!target || isPreparing || isSending) return;
 
-    const nextRotation = (rotation + 90) % 360;
+    const nextRotation = (target.rotation + 90) % 360;
     setIsPreparing(true);
 
     try {
-      const prepared = await processImageFile(sourceFile, nextRotation);
-      setRotation(nextRotation);
-      replacePhoto(prepared);
+      const processed = await processImageFile(target.file, nextRotation);
+      if (target.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+
+      const nextPages = pages.map((page, index) =>
+        index === activeIndex
+          ? {
+              ...page,
+              rotation: nextRotation,
+              previewUrl: processed.previewUrl,
+              base64: processed.base64,
+              mimeType: processed.mimeType,
+              width: processed.width,
+              height: processed.height,
+              quality: processed.quality,
+            }
+          : page
+      );
+      pagesRef.current = nextPages;
+      setPages(nextPages);
     } catch (err) {
-      replacePhoto(null);
-      setSourceFile(null);
-      setRotation(0);
       const code = KNOWN_UPLOAD_ERRORS.has(err?.message)
         ? err.message
         : 'UNSUPPORTED_IMAGE';
@@ -192,8 +362,11 @@ export default function App() {
   }
 
   async function handleExplain() {
-    if (!photo || isPreparing || sendingRef.current) return;
+    if ((!pdfDoc && pages.length === 0) || isPreparing || sendingRef.current) {
+      return;
+    }
 
+    stopActiveSpeech();
     sendingRef.current = true;
     setIsSending(true);
     setStep('loading');
@@ -204,15 +377,20 @@ export default function App() {
     const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
+      let uploadPages;
+      if (pdfDoc) {
+        uploadPages = [{ data: pdfDoc.base64, mimeType: pdfDoc.mimeType }];
+      } else {
+        uploadPages = await prepareImagePagesForUpload(pages);
+      }
+
       const response = await fetch('/api/decode', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          imageBase64: photo.base64,
-          mimeType: photo.mimeType,
-          language,
+          pages: uploadPages,
         }),
         signal: controller.signal,
       });
@@ -228,7 +406,15 @@ export default function App() {
         const code = payload?.error?.code;
         if (response.status === 413 || code === 'FILE_TOO_LARGE') {
           showError('FILE_TOO_LARGE');
-        } else if (response.status === 429 || response.status === 503 || code === 'API_LIMIT') {
+        } else if (code === 'PDF_TOO_LARGE') {
+          showError('PDF_TOO_LARGE');
+        } else if (code === 'TOO_MANY_PAGES') {
+          showError('TOO_MANY_PAGES');
+        } else if (
+          response.status === 429 ||
+          response.status === 503 ||
+          code === 'API_LIMIT'
+        ) {
           showError('API_LIMIT');
         } else if (response.status === 504 || code === 'TIMEOUT') {
           showError('TIMEOUT');
@@ -256,15 +442,33 @@ export default function App() {
       }
 
       setResult({
-        type: payload.type || null,
-        summary: payload.summary || null,
-        actions: Array.isArray(payload.actions) ? payload.actions : [],
+        sender: payload.sender || null,
+        dates: Array.isArray(payload.dates) ? payload.dates : [],
         lastDate: payload.lastDate || null,
-        amount: payload.amount || null,
+        amounts: Array.isArray(payload.amounts) ? payload.amounts : [],
+        amountPayable: payload.amountPayable || null,
+        text: {
+          en: payload.text?.en || {
+            documentType: null,
+            summary: null,
+            actions: [],
+            warnings: [],
+            unclearParts: [],
+          },
+          ml: payload.text?.ml || {
+            documentType: null,
+            summary: null,
+            actions: [],
+            warnings: [],
+            unclearParts: [],
+          },
+        },
       });
       setStep('result');
     } catch (err) {
-      if (err?.name === 'AbortError') {
+      if (err?.message === 'FILE_TOO_LARGE') {
+        showError('FILE_TOO_LARGE');
+      } else if (err?.name === 'AbortError') {
         showError('TIMEOUT');
       } else {
         showError('NETWORK_ERROR');
@@ -278,6 +482,21 @@ export default function App() {
 
   const errorCopy =
     (errorCode && t.errors[errorCode]) || t.errors.SERVER_ERROR;
+
+  const hasMedia = Boolean(pdfDoc) || pages.length > 0;
+  const canRetrySameMedia =
+    hasMedia &&
+    errorCode !== 'NOT_A_DOCUMENT' &&
+    errorCode !== 'UNREADABLE_PHOTO' &&
+    errorCode !== 'FILE_TOO_LARGE' &&
+    errorCode !== 'PDF_TOO_LARGE' &&
+    errorCode !== 'INVALID_PDF' &&
+    errorCode !== 'TOO_MANY_PAGES' &&
+    errorCode !== 'MIXED_FILE_TYPES' &&
+    errorCode !== 'IMAGE_TOO_SMALL' &&
+    errorCode !== 'HEIC_NOT_SUPPORTED' &&
+    errorCode !== 'MULTIPLE_FILES' &&
+    errorCode !== 'UNSUPPORTED_IMAGE';
 
   return (
     <div
@@ -304,7 +523,7 @@ export default function App() {
         accept="image/*"
         capture="environment"
         className="visually-hidden"
-        onChange={(event) => handleFileChange(event, 'camera')}
+        onChange={(event) => handleFileChange(event, 'camera', { append: false })}
         tabIndex={-1}
         aria-hidden="true"
       />
@@ -312,9 +531,21 @@ export default function App() {
       <input
         ref={galleryInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,application/pdf,.pdf"
+        multiple
         className="visually-hidden"
-        onChange={(event) => handleFileChange(event, 'gallery')}
+        onChange={(event) => handleFileChange(event, 'gallery', { append: false })}
+        tabIndex={-1}
+        aria-hidden="true"
+      />
+
+      <input
+        ref={addPageInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="visually-hidden"
+        onChange={(event) => handleFileChange(event, 'gallery', { append: true })}
         tabIndex={-1}
         aria-hidden="true"
       />
@@ -323,7 +554,7 @@ export default function App() {
         {step === 'home' && (
           <UploadScreen
             language={language}
-            onLanguageChange={setLanguage}
+            onLanguageChange={handleLanguageChange}
             onTakePhoto={openCameraPicker}
             onChooseGallery={openGalleryPicker}
             onFilesDropped={handleFilesDropped}
@@ -332,9 +563,16 @@ export default function App() {
           />
         )}
 
-        {step === 'preview' && photo && (
+        {step === 'preview' && hasMedia && (
           <Preview
-            photo={photo}
+            pages={pages}
+            activeIndex={activeIndex}
+            pdfDoc={pdfDoc}
+            maxPages={MAX_IMAGE_PAGES}
+            onSelectPage={handleSelectPage}
+            onAddPage={openAddPagePicker}
+            onRemovePage={handleRemovePage}
+            onMovePage={handleMovePage}
             onExplain={handleExplain}
             onRotate={handleRotate}
             onRetake={handleRetake}
@@ -357,58 +595,13 @@ export default function App() {
         )}
 
         {step === 'result' && result && (
-          <article className="paper-card" aria-live="polite">
-            <div className="result-header">
-              <h2 className="section-heading">{t.sectionType}</h2>
-              <h1 className="doc-type">{result.type || t.unknownType}</h1>
-            </div>
-
-            <section className="result-section">
-              <h2 className="section-heading">{t.sectionActions}</h2>
-              {result.actions.length > 0 ? (
-                <ul className="action-list">
-                  {result.actions.map((action, index) => (
-                    <li key={index}>{action}</li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="summary-text">{t.noActions}</p>
-              )}
-            </section>
-
-            <div className="key-facts-grid">
-              <div className="key-fact-box">
-                <h2 className="section-heading">{t.sectionLastDate}</h2>
-                {result.lastDate ? (
-                  <span className="highlight-value">{result.lastDate}</span>
-                ) : (
-                  <span className="not-found-value">{t.notFound}</span>
-                )}
-              </div>
-
-              <div className="key-fact-box">
-                <h2 className="section-heading">{t.sectionAmount}</h2>
-                {result.amount ? (
-                  <span className="highlight-value">{result.amount}</span>
-                ) : (
-                  <span className="not-found-value">{t.notFound}</span>
-                )}
-              </div>
-            </div>
-
-            <section className="result-section">
-              <h2 className="section-heading">{t.sectionSummary}</h2>
-              <p className="summary-text">{result.summary || t.noSummary}</p>
-            </section>
-
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={resetToHome}
-            >
-              {t.scanAnotherBtn}
-            </button>
-          </article>
+          <ResultCard
+            result={result}
+            language={language}
+            onLanguageChange={handleLanguageChange}
+            onDecodeAnother={resetToHome}
+            t={t}
+          />
         )}
 
         {step === 'error' && (
@@ -440,30 +633,23 @@ export default function App() {
               >
                 {t.chooseGalleryBtn}
               </button>
-              {photo &&
-                errorCode !== 'NOT_A_DOCUMENT' &&
-                errorCode !== 'UNREADABLE_PHOTO' &&
-                errorCode !== 'FILE_TOO_LARGE' &&
-                errorCode !== 'IMAGE_TOO_SMALL' &&
-                errorCode !== 'HEIC_NOT_SUPPORTED' &&
-                errorCode !== 'MULTIPLE_FILES' &&
-                errorCode !== 'UNSUPPORTED_IMAGE' && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={handleExplain}
-                    disabled={isSending}
-                  >
-                    {t.tryAgainBtn}
-                  </button>
-                )}
+              {canRetrySameMedia && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleExplain}
+                  disabled={isSending}
+                >
+                  {t.tryAgainBtn}
+                </button>
+              )}
             </div>
           </section>
         )}
       </main>
 
       <footer className="app-footer">
-        <p className="disclaimer-text">{t.disclaimer}</p>
+        {step !== 'result' && <p className="disclaimer-text">{t.disclaimer}</p>}
       </footer>
     </div>
   );

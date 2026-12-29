@@ -39,24 +39,6 @@ function GalleryIcon() {
   );
 }
 
-function CheckDot() {
-  return (
-    <svg
-      width="18"
-      height="18"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <polyline points="20 6 9 17 4 12" />
-    </svg>
-  );
-}
-
 export default function UploadScreen({
   language,
   onLanguageChange,
@@ -169,29 +151,11 @@ export default function UploadScreen({
         </button>
       </div>
 
+      <p className="home-privacy-note">{t.homePrivacyNote}</p>
+
       <p className={`drop-hint ${isDragging ? 'is-active' : ''}`}>
         {isDragging ? t.dropActiveHint : t.dropHint}
       </p>
-
-      <div className="tips-box">
-        <h2 className="section-heading">{t.tipsHeading}</h2>
-        <ul className="tips-list">
-          <li>
-            <CheckDot />
-            <span>{t.tipFlat}</span>
-          </li>
-          <li>
-            <CheckDot />
-            <span>{t.tipLight}</span>
-          </li>
-          <li>
-            <CheckDot />
-            <span>{t.tipWholePage}</span>
-          </li>
-        </ul>
-      </div>
-
-      <p className="helper-text">{t.homeHint}</p>
     </section>
   );
 }
